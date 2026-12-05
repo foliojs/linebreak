@@ -47,3 +47,16 @@ export const SG = 45;  // Surrogates
 export const SP = 46;  // Space
 export const HH = 47;  // Unambiguous Hyphen
 export const XX = 48;  // Unknown
+
+export const CLASS_COUNT = XX + 1;
+
+// Sets of classes, read once per character pair: a table indexed by class rather than a
+// Set or an array literal, which would be searched, or built, on every call
+export const classSet = (...classes) => {
+  const set = new Uint8Array(CLASS_COUNT);
+  for (const c of classes) {
+    set[c] = 1;
+  }
+  return set;
+};
+export const alphabeticClasses = classSet(AL, HL);

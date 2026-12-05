@@ -1,40 +1,28 @@
 import { UnicodeTrie } from 'unicode-trie';
 import {
-  BK, CR, LF, NL, SG, WJ, SP, ZW, ZWJ, BA, HY, NS, AI, AL, CJ, HL, RI, SA,
-  OP, QU, GL, CL, CP, EX, IS, SY, CM, AK, AP, AS, VF, VI, XX, NU, PR, PO, CB,
-  BB, B2, IN, ID, EB, EM, JL, JV, JT, H2, H3, HH
+  BK, CR, LF, NL, SG, WJ, SP, ZW, ZWJ, HY, NS, AI, AL, CJ, HL, RI, SA,
+  OP, QU, GL, CL, CP, EX, IS, SY, CM, AK, AP, AS, VF, VI, XX, NU, CB, B2, HH,
+  CLASS_COUNT, classSet, alphabeticClasses
 } from './classes.js';
-import { CLASS_MASK, INITIAL_PUNCTUATION, FINAL_PUNCTUATION, EAST_ASIAN, UNASSIGNED_EXTENDED_PICTOGRAPHIC } from './trie-properties.js';
+import {
+  pairTable, BREAK, QUOTE_CONTEXT, HYPHEN_CONTEXT, NUMERIC_CONTEXT, AKSARA_CONTEXT,
+  BRACKET_CONTEXT, RI_CONTEXT, EMOJI_CONTEXT
+} from './pair-table.js';
+import {
+  CLASS_MASK, INITIAL_PUNCTUATION, FINAL_PUNCTUATION, EAST_ASIAN, UNASSIGNED_EXTENDED_PICTOGRAPHIC
+} from './trie-properties.js';
 import data from './classes-trie-data.js';
 
 export { UNICODE_VERSION } from './unicode-version.js';
 
 const classTrie = new UnicodeTrie(data);
-
-// Sets of classes, read once per character pair: a table indexed by class rather than a
-// Set or an array literal, which would be searched, or built, on every call
-const classSet = (...classes) => {
-  const set = new Uint8Array(XX + 1);
-  for (const c of classes) {
-    set[c] = 1;
-  }
-  return set;
-};
 const quoteStartClasses = classSet(BK, CR, LF, NL, OP, QU, GL, SP, ZW);
 const quoteEndClasses = classSet(SP, GL, WJ, CL, QU, CP, EX, IS, SY, BK, CR, LF, NL, ZW);
 const combiningExceptions = classSet(BK, CR, LF, NL, SP, ZW);
 const hyphenStartClasses = classSet(BK, CR, LF, NL, SP, ZW, CB, GL);
-const alphabeticClasses = classSet(AL, HL);
-const hangulClasses = classSet(JL, JV, JT, H2, H3);
 const closingClasses = classSet(CL, CP, EX, SY);
-const ideographicClasses = classSet(ID, EB, EM);
-const prefixPostfixClasses = classSet(PR, PO);
-const letterNumberClasses = classSet(AL, HL, NU);
-const jamoAfterLClasses = classSet(JL, JV, H2, H3);
-const jamoVClasses = classSet(JV, H2);
-const jamoVTClasses = classSet(JV, JT);
-const jamoTClasses = classSet(JT, H3);
-const isAksara = (context) => context !== null && (context.type === AK || context.type === AS || context.codePoint === 0x25cc);
+const DOTTED_CIRCLE = 0x25cc;
+const isAksara = (context) => context !== null && (context.type === AK || context.type === AS || context.codePoint === DOTTED_CIRCLE);
 
 // What is known of one character of the string, the base it attaches to for a mark. A
 // breaker keeps three of them, the character, the one before it and the one before that,
@@ -194,7 +182,6 @@ export class LineBreaker {
   _getRuleBreak(lastClass) {
     const left = this.leftContext;
     const right = this.context;
-    const before = this.beforeLeftContext;
 
     // LB7
     if (right.type === ZW) {
@@ -265,122 +252,81 @@ export class LineBreaker {
       return true;
     }
 
-    // LB19/LB19a: directional quotes can break when surrounded by East Asian text
-    if (right.type === QU && (!right.initialPunctuation || !left.eastAsian || !this._followingEastAsian())) {
+    // LB7-LB18 have already been applied
+
+    const decision = pairTable[left.type * CLASS_COUNT + right.type];
+    return decision > BREAK
+      ? this._getContextualBreak(decision)
+      : decision === BREAK;
+  }
+
+  _getContextualBreak(decision) {
+    const left = this.leftContext;
+    const right = this.context;
+    const before = this.beforeLeftContext;
+    const leftType = left.type;
+    const rightType = right.type;
+
+    // LB19/LB19a: directional quotes can break when surrounded by East Asian text.
+    if (decision & QUOTE_CONTEXT) {
+      if (rightType === QU && (!right.initialPunctuation || !left.eastAsian || !this._followingEastAsian())) {
+        return false;
+      }
+
+      if (leftType === QU && (!left.finalQuote || !right.eastAsian || before === null || !before.eastAsian)) {
+        return false;
+      }
+    }
+
+    // LB20a/LB21a: word-initial and Hebrew hyphens.
+    if (decision & HYPHEN_CONTEXT) {
+      if (alphabeticClasses[rightType] === 1 && (before === null || hyphenStartClasses[before.type] === 1)) {
+        return false;
+      }
+      if (before !== null && before.type === HL && rightType !== HL) {
+        return false;
+      }
+    }
+
+    // LB25: retain numeric context across separators and an optional closing bracket.
+    if (decision & NUMERIC_CONTEXT) {
+      if (rightType === OP) {
+        const following = this._followingClass();
+        if (following === NU || (following === IS && this._followingClass(2) === NU)) {
+          return false;
+        }
+      } else if (left.numeric || left.numericClose) {
+        return false;
+      }
+    }
+
+    // LB28a: a dotted circle shares its class with other characters.
+    if (decision & AKSARA_CONTEXT) {
+      if ((leftType === AP && right.codePoint === DOTTED_CIRCLE) ||
+          (left.codePoint === DOTTED_CIRCLE && (rightType === VF || rightType === VI)) ||
+          (leftType === VI && isAksara(before) && (rightType === AK || right.codePoint === DOTTED_CIRCLE)) ||
+          (isAksara(left) && isAksara(right) && this._followingClass() === VF)) {
+        return false;
+      }
+    }
+
+    // LB30: only non-East-Asian brackets join adjacent letters and numbers.
+    if (decision & BRACKET_CONTEXT) {
+      if (rightType === OP ? !right.eastAsian : !left.eastAsian) {
+        return false;
+      }
+    }
+
+    // LB30a/LB30b
+    if ((decision & RI_CONTEXT) && left.regionalIndicators % 2 === 1) {
       return false;
     }
 
-    if (left.type === QU && (!left.finalQuote || !right.eastAsian || before === null || !before.eastAsian)) {
+    if ((decision & EMOJI_CONTEXT) && left.unassignedExtendedPictographic) {
       return false;
     }
 
-    // LB20
-    if (left.type === CB || right.type === CB) {
-      return true;
-    }
-
-    // LB20a: word-initial hyphens
-    if ((left.type === HY || left.type === HH) && alphabeticClasses[right.type] === 1 &&
-        (before === null || hyphenStartClasses[before.type] === 1)) {
-      return false;
-    }
-
-    // LB21
-    if (right.type === BA || right.type === HY || right.type === HH || right.type === NS || left.type === BB) {
-      return false;
-    }
-
-    // LB21a/LB21b
-    if ((before !== null && before.type === HL && (left.type === HY || left.type === HH) && right.type !== HL) ||
-        (left.type === SY && right.type === HL)) {
-      return false;
-    }
-
-    // LB22
-    if (right.type === IN) {
-      return false;
-    }
-
-    // LB23
-    if ((alphabeticClasses[left.type] === 1 && right.type === NU) ||
-        (left.type === NU && alphabeticClasses[right.type] === 1)) {
-      return false;
-    }
-
-    // LB23a
-    if ((left.type === PR && ideographicClasses[right.type] === 1) ||
-        (ideographicClasses[left.type] === 1 && right.type === PO)) {
-      return false;
-    }
-
-    // LB24
-    if ((prefixPostfixClasses[left.type] === 1 && alphabeticClasses[right.type] === 1) ||
-        (alphabeticClasses[left.type] === 1 && prefixPostfixClasses[right.type] === 1)) {
-      return false;
-    }
-
-    // LB25: retain numeric context across separators and an optional closing bracket
-    if ((right.type === PO || right.type === PR) && (left.numeric || left.numericClose)) {
-      return false;
-    }
-
-    if ((left.type === PO || left.type === PR) && right.type === OP) {
-      const following = this._followingClass();
-      if (following === NU || (following === IS && this._followingClass(2) === NU)) return false;
-    }
-
-    if (right.type === NU && (left.type === PO || left.type === PR || left.type === HY || left.type === IS || left.numeric)) {
-      return false;
-    }
-
-    // LB26
-    if ((left.type === JL && jamoAfterLClasses[right.type] === 1) ||
-        (jamoVClasses[left.type] === 1 && jamoVTClasses[right.type] === 1) ||
-        (jamoTClasses[left.type] === 1 && right.type === JT)) {
-      return false;
-    }
-
-    // LB27
-    if ((hangulClasses[left.type] === 1 && right.type === PO) ||
-        (left.type === PR && hangulClasses[right.type] === 1)) {
-      return false;
-    }
-
-    // LB28
-    if (alphabeticClasses[left.type] === 1 && alphabeticClasses[right.type] === 1) {
-      return false;
-    }
-
-    // LB28a: preserve Brahmic orthographic syllables, including dotted circles.
-    if ((left.type === AP && isAksara(right)) ||
-        (isAksara(left) && (right.type === VF || right.type === VI)) ||
-        (isAksara(before) && left.type === VI && (right.type === AK || right.codePoint === 0x25cc)) ||
-        (isAksara(left) && isAksara(right) && this._followingClass() === VF)) {
-      return false;
-    }
-
-    // LB29
-    if (left.type === IS && alphabeticClasses[right.type] === 1) {
-      return false;
-    }
-
-    // LB30: only non-East-Asian brackets join adjacent letters and numbers
-    if ((right.type === OP && !right.eastAsian && letterNumberClasses[left.type] === 1) ||
-        (left.type === CP && !left.eastAsian && letterNumberClasses[right.type] === 1)) {
-      return false;
-    }
-
-    // LB30a: attached combining marks do not advance the RI count.
-    if (left.type === RI && right.type === RI && left.regionalIndicators % 2 === 1) {
-      return false;
-    }
-
-    // LB30b
-    if ((left.type === EB || left.unassignedExtendedPictographic) && right.type === EM) {
-      return false;
-    }
-
-    return true; // LB31
+    return true;
   }
 
   _getSimpleBreak() {
